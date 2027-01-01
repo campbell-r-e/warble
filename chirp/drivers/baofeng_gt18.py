@@ -268,7 +268,9 @@ class BaofengGT18(RB18Radio):
         chirp_common.PowerLevel('Low', watts=0.5),
     ]
 
-    VALID_BANDS = [(162000000, 164000000),   # NOAA weather
+    # The weather channels (NOAA_FREQS) start at 161.650 MHz.  Every channel
+    # frequency is fixed, so this range only affects validation.
+    VALID_BANDS = [(161650000, 164000000),
                    (461000000, 468000000)]   # FRS / GMRS
 
     _upper = 32
@@ -351,7 +353,8 @@ class BaofengGT18(RB18Radio):
         # NOAA channels are always populated regardless of what's in memory
         if _mem.rxfreq.get_raw() == BLANK_FREQ:
             if 23 <= number <= 32:
-                mem.immutable = self._get_immutable(number, mem)
+                # With no record in the image there is nowhere to keep skip
+                mem.immutable = self._get_immutable(number, mem) + ['skip']
                 return mem
             mem.empty = True
             return mem
@@ -365,13 +368,15 @@ class BaofengGT18(RB18Radio):
 
         TONES.get_tone(_mem, mem)
 
+        mem.immutable = self._get_immutable(number, mem)
         mem.extra = RadioSettings()
         rs = RadioSetting(
             'busylock', 'Busy Channel Lock',
             RadioSettingValueBoolean(not _mem.bcl))
+        # Nothing writes it back on a weather channel
+        rs.value.set_mutable(not 23 <= number <= self._upper)
         mem.extra.append(rs)
 
-        mem.immutable = self._get_immutable(number, mem)
         return mem
 
     def _get_immutable(self, number, mem):
@@ -405,7 +410,7 @@ class BaofengGT18(RB18Radio):
             mem.power = None
             return ['empty', 'freq', 'duplex', 'offset', 'mode', 'power',
                     'tmode', 'ctone', 'rtone', 'dtcs', 'rx_dtcs',
-                    'dtcs_polarity', 'skip', 'extra']
+                    'dtcs_polarity']
 
         return []
 
@@ -415,6 +420,9 @@ class BaofengGT18(RB18Radio):
         _mem = self._memobj.memory[mem.number - 1]
 
         if 23 <= mem.number <= 32:
+            # A blank record (all 0xFF) is left blank
+            if _mem.rxfreq.get_raw() != BLANK_FREQ:
+                _mem.skip = mem.skip == 'S'
             _mem.narrow = 1
             return
 

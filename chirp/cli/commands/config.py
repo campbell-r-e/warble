@@ -104,7 +104,10 @@ def _describe(path, setting):
     vtype = _value_type(val)
     out["type"] = vtype
     out["settable"] = True
-    if vtype == "boolean":
+    if not val.initialized:
+        # The driver could not load this value from the image
+        out["value"] = None
+    elif vtype == "boolean":
         out["value"] = bool(val.get_value())
     elif vtype == "integer":
         out["value"] = int(val.get_value())

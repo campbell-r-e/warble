@@ -282,7 +282,8 @@ class TestCliProgram(base.BaseTest):
         mem = directory.get_radio_by_image(self.img).get_memory(0)
         self.assertEqual(mem.freq, 146520000)
         self.assertEqual(
-            [f for f in os.listdir(self.tempdir) if f.endswith('.tmp')], [])
+            [f for f in os.listdir(self.tempdir)
+             if f.startswith('.warble-')], [])
 
 
 class TestMainRendering(base.BaseTest):

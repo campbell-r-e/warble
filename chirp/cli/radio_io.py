@@ -177,7 +177,10 @@ def save_image_atomic(radio, path, overwrite=True):
     """
     path = os.path.realpath(path)
     directory_name = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(prefix=".warble-", suffix=".tmp",
+    # save_mmap writes the model metadata only to a name ending in .img, so
+    # the temporary name must end the way the destination does.
+    suffix = ".img" if path.lower().endswith(".img") else ".tmp"
+    fd, tmp = tempfile.mkstemp(prefix=".warble-", suffix=suffix,
                                dir=directory_name)
     os.close(fd)
     try:

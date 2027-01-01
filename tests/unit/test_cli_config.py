@@ -97,3 +97,12 @@ class TestCliConfig(base.BaseTest):
             self._run("set", self.img, "--name", "basic.save",
                       "--value", "not-an-option")
         self.assertEqual(cm.exception.exit_code, EXIT_VALIDATION)
+
+    def test_list_reports_unloaded_values_as_null(self):
+        # The sample NX-800 image has values its driver cannot load; one of
+        # them must not stop the whole listing.
+        img = os.path.join(os.path.dirname(IMG), 'Kenwood_NX-800.img')
+        settings = self._run("list", img)["settings"]
+        values = {s["path"].split(".")[-1]: s.get("value") for s in settings}
+        self.assertIsNone(values["low_volume_level"])
+        self.assertIn("rxtone0", values)

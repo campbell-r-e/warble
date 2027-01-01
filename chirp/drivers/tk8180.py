@@ -523,7 +523,7 @@ class KenwoodOSTMixin:
         return str(cur)
 
     def _get_ost(self, parent=None):
-        tones = chirp_common.TONES[:]
+        tones = list(chirp_common.TONES)
 
         def apply_tone(setting, index, which):
             if str(setting.value) == 'Off':

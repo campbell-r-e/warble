@@ -22,19 +22,19 @@ standard RB18 handshake is a password challenge/response that follows the
 ident exchange (steps 7-9 below); write-mode entry also adds a b'E'->b'F'
 exchange before re-handshaking.
 
-Tone encoding: CTCSS is BCD-compatible with the T18 family.  DCS uses raw
-binary for the code value rather than packed BCD (e.g. code 23 -> 0x17, not
-0x23), so get_memory / set_memory are overridden to use the local helpers.
+The channel record has the RB18 layout.  Tones use the common Kenwood model
+with BCD CTCSS and a binary DCS code (e.g. code 23 -> 0x17), unlike the
+T18 family's BCD DCS, so get_memory / set_memory are overridden.
 """
 
 import logging
-import struct
 
 from chirp import (
     bitwise,
     chirp_common,
     directory,
     errors,
+    kenwood_tone,
     memmap,
 )
 from chirp.drivers.radtel_t18 import (
@@ -70,13 +70,17 @@ WRITE_SIZE = 8   # bytes per write block (reads use inherited BLOCK_SIZE=16)
 
 MEM_FORMAT = """
 struct {
-  u8 rxfreq[4];    // BCD-hex LE (see _decode_freq / _encode_freq)
-  u8 txfreq[4];
-  u8 rx_tonelo;    // CTCSS/DCS low byte
-  u8 rx_tonehi;    // high byte: bit[7]=DCS bit[6]=Inverted [2:0]=MSBs
-  u8 tx_tonelo;
-  u8 tx_tonehi;
-  u8 flags;        // [4]=~scan_add [3]=pwr [2]=nfm [0]=~busy
+  lbcd rxfreq[4];
+  lbcd txfreq[4];
+  ul16 rxtone;
+  ul16 txtone;
+  u8 jumpcode:1,
+     unknown1:2,
+     skip:1,        // set = left out of scan
+     highpower:1,
+     narrow:1,
+     unknown2:1,
+     bcl:1;         // clear = busy channel lockout on
   u8 unknown[3];
 } memory[99];
 
@@ -106,6 +110,12 @@ struct {
   u8 pad[2];
 } pwdsettings;
 """
+
+TONES = kenwood_tone.KenwoodToneModel(0x8000, 0x4000, tone_init=0xFFFF,
+                                      tone_flag=0, dcs_enc_base=10,
+                                      tone_enc_base=16)
+
+BLANK_FREQ = b'\xff' * 4
 
 # -- FRS / NOAA frequency tables ----------------------------------------------
 
@@ -137,65 +147,6 @@ TOT_LIST = ['Off', '30s', '60s', '90s', '120s',
 VOICE_LIST = ['English', 'Chinese']
 EMERG_LIST = ['Local Alarm (radio only)', 'Remote Alarm (transmit)']
 VOX_LIST = [str(i) for i in range(1, 10)]
-
-
-# -- Frequency encode / decode ------------------------------------------------
-
-def _decode_freq(raw4):
-    """4 LE bytes to CHIRP frequency in Hz.  Returns 0 for blank (0xFF...)."""
-    if raw4[3] == 0xFF:
-        return 0
-    val = struct.unpack('<I', bytes(raw4))[0]
-    dec = int(format(val, '08x'))
-    return dec * 10
-
-
-def _encode_freq(hz):
-    """CHIRP Hz to 4 LE bytes.  hz=0 encodes as blank 0xFFFFFFFF."""
-    if hz == 0:
-        return b'\xff\xff\xff\xff'
-    dec = hz // 10
-    val = int(str(dec), 16)
-    return struct.pack('<I', val)
-
-
-# -- Sub-audio encode / decode ------------------------------------------------
-
-def _tone_type(hi):
-    if hi == 0xFF:
-        return 'off'
-    if hi & 0x80:
-        return 'dcs'
-    return 'ctcss'
-
-
-def _decode_ctcss(lo, hi):
-    if hi == 0x00:
-        return None
-    bcd = (hi << 8) | lo
-    s = format(bcd, 'x')
-    return float(s[:-1] + '.' + s[-1])
-
-
-def _encode_ctcss(tone):
-    s = '{:.1f}'.format(tone).replace('.', '')
-    bcd = int(s, 16)
-    return bcd & 0xFF, (bcd >> 8) & 0xFF
-
-
-def _decode_dcs(lo, hi):
-    if hi == 0xFF:
-        return None
-    inverted = (hi & 0xC0) == 0xC0
-    code = ((hi & 0x07) << 8) | lo
-    return code, ('R' if inverted else 'N')
-
-
-def _encode_dcs(code, pol):
-    lo = code & 0xFF
-    hi = (code >> 8) & 0x07
-    hi |= 0xC0 if pol == 'R' else 0x80
-    return lo, hi
 
 
 # -- Protocol helpers ---------------------------------------------------------
@@ -391,62 +342,6 @@ class BaofengGT18(RB18Radio):
     def match_model(cls, filedata, filename):
         return False
 
-    # -- Sub-audio helpers ----------------------------------------------------
-
-    def _get_tone(self, mem, _mem):
-        tx_lo = int(_mem.tx_tonelo)
-        tx_hi = int(_mem.tx_tonehi)
-        rx_lo = int(_mem.rx_tonelo)
-        rx_hi = int(_mem.rx_tonehi)
-
-        tx_type = _tone_type(tx_hi)
-        rx_type = _tone_type(rx_hi)
-
-        if tx_type == 'ctcss':
-            tx_tmode = 'Tone'
-            tx_tone = _decode_ctcss(tx_lo, tx_hi)
-            tx_pol = 'N'
-        elif tx_type == 'dcs':
-            code, pol = _decode_dcs(tx_lo, tx_hi)
-            tx_tmode, tx_tone, tx_pol = 'DTCS', code, pol
-        else:
-            tx_tmode, tx_tone, tx_pol = '', None, 'N'
-
-        if rx_type == 'ctcss':
-            rx_tmode = 'Tone'
-            rx_tone = _decode_ctcss(rx_lo, rx_hi)
-            rx_pol = 'N'
-        elif rx_type == 'dcs':
-            code, pol = _decode_dcs(rx_lo, rx_hi)
-            rx_tmode, rx_tone, rx_pol = 'DTCS', code, pol
-        else:
-            rx_tmode, rx_tone, rx_pol = '', None, 'N'
-
-        chirp_common.split_tone_decode(
-            mem,
-            (tx_tmode, tx_tone, tx_pol),
-            (rx_tmode, rx_tone, rx_pol))
-
-    def _set_tone(self, mem, _mem):
-        ((tx_tmode, tx_tone, tx_pol),
-         (rx_tmode, rx_tone, rx_pol)) = chirp_common.split_tone_encode(mem)
-
-        if tx_tmode == 'Tone':
-            _mem.tx_tonelo, _mem.tx_tonehi = _encode_ctcss(tx_tone)
-        elif tx_tmode == 'DTCS':
-            _mem.tx_tonelo, _mem.tx_tonehi = _encode_dcs(tx_tone, tx_pol)
-        else:
-            _mem.tx_tonelo = 0xFF
-            _mem.tx_tonehi = 0xFF
-
-        if rx_tmode == 'Tone':
-            _mem.rx_tonelo, _mem.rx_tonehi = _encode_ctcss(rx_tone)
-        elif rx_tmode == 'DTCS':
-            _mem.rx_tonelo, _mem.rx_tonehi = _encode_dcs(rx_tone, rx_pol)
-        else:
-            _mem.rx_tonelo = 0xFF
-            _mem.rx_tonehi = 0xFF
-
     # -- Memory read ----------------------------------------------------------
 
     def get_memory(self, number):
@@ -454,29 +349,26 @@ class BaofengGT18(RB18Radio):
         mem = chirp_common.Memory(number)
 
         # NOAA channels are always populated regardless of what's in memory
-        if bytes(_mem.rxfreq) == b'\xff\xff\xff\xff':
+        if _mem.rxfreq.get_raw() == BLANK_FREQ:
             if 23 <= number <= 32:
                 mem.immutable = self._get_immutable(number, mem)
                 return mem
             mem.empty = True
             return mem
 
-        mem.freq = _decode_freq(bytes(_mem.rxfreq))
+        mem.freq = int(_mem.rxfreq) * 10
         mem.duplex = ''
         mem.offset = 0
+        mem.mode = 'NFM' if _mem.narrow else 'FM'
+        mem.skip = 'S' if _mem.skip else ''
+        mem.power = self.POWER_LEVELS[0 if _mem.highpower else 1]
 
-        flags = int(_mem.flags)
-        mem.mode = 'NFM' if (flags & 0x04) else 'FM'
-        mem.skip = 'S' if (flags & 0x10) else ''
-        mem.power = (self.POWER_LEVELS[0] if (flags & 0x08)
-                     else self.POWER_LEVELS[1])
-
-        self._get_tone(mem, _mem)
+        TONES.get_tone(_mem, mem)
 
         mem.extra = RadioSettings()
         rs = RadioSetting(
             'busylock', 'Busy Channel Lock',
-            RadioSettingValueBoolean(not bool(flags & 0x01)))
+            RadioSettingValueBoolean(not _mem.bcl))
         mem.extra.append(rs)
 
         mem.immutable = self._get_immutable(number, mem)
@@ -520,12 +412,11 @@ class BaofengGT18(RB18Radio):
     # -- Memory write ---------------------------------------------------------
 
     def set_memory(self, mem):
-        if 23 <= mem.number <= 32:
-            _mem = self._memobj.memory[mem.number - 1]
-            _mem.flags = int(_mem.flags) | 0x04
-            return
-
         _mem = self._memobj.memory[mem.number - 1]
+
+        if 23 <= mem.number <= 32:
+            _mem.narrow = 1
+            return
 
         if mem.empty:
             _mem.set_raw(b'\xff' * 16)
@@ -536,29 +427,24 @@ class BaofengGT18(RB18Radio):
         else:
             hz = mem.freq
 
-        rx_bytes = _encode_freq(hz)
-        tx_bytes = _encode_freq(hz)
-        for i in range(4):
-            _mem.rxfreq[i] = rx_bytes[i]
-            _mem.txfreq[i] = tx_bytes[i]
+        self._write_channel(_mem, mem, hz)
+        _mem.highpower = str(mem.power) == 'High'
+        _mem.narrow = mem.mode == 'NFM'
 
-        self._set_tone(mem, _mem)
+    def _write_channel(self, _mem, mem, hz):
+        """Rewrite the whole record, except for power and bandwidth."""
+        _mem.set_raw(b'\x00' * 16)
+        _mem.rxfreq = hz // 10
+        _mem.txfreq = hz // 10
+        TONES.set_tone(mem, _mem)
+        _mem.skip = mem.skip == 'S'
 
         busylock = False
         if mem.extra:
             for setting in mem.extra:
                 if setting.get_name() == 'busylock':
                     busylock = bool(setting.value)
-
-        flags = 0
-        flags |= 0x10 if mem.skip == 'S' else 0
-        flags |= 0x08 if str(mem.power) == 'High' else 0
-        flags |= 0x04 if mem.mode == 'NFM' else 0
-        flags |= 0x00 if busylock else 0x01
-        _mem.flags = flags
-
-        for i in range(3):
-            _mem.unknown[i] = 0x00
+        _mem.bcl = not busylock
 
     # -- Settings -------------------------------------------------------------
 
@@ -745,24 +631,5 @@ class BaofengGT18PMR(BaofengGT18):
             _mem.set_raw(b'\xff' * 16)
             return
 
-        hz = PMR_FREQS[mem.number - 1]
-        rx_bytes = _encode_freq(hz)
-        for i in range(4):
-            _mem.rxfreq[i] = rx_bytes[i]
-            _mem.txfreq[i] = rx_bytes[i]
-
-        self._set_tone(mem, _mem)
-
-        busylock = False
-        if mem.extra:
-            for setting in mem.extra:
-                if setting.get_name() == 'busylock':
-                    busylock = bool(setting.value)
-
-        flags = 0x04                            # always NFM, always Low power
-        flags |= 0x10 if mem.skip == 'S' else 0
-        flags |= 0x00 if busylock else 0x01     # busylock inverted
-        _mem.flags = flags
-
-        for i in range(3):
-            _mem.unknown[i] = 0x00
+        self._write_channel(_mem, mem, PMR_FREQS[mem.number - 1])
+        _mem.narrow = 1                          # always NFM, always Low power

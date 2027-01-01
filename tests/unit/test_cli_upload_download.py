@@ -183,6 +183,19 @@ class TestRadioIoHelpers(base.BaseTest):
         radio.save_mmap.side_effect = save
         return radio
 
+    def test_save_image_atomic_keeps_model_metadata(self):
+        # Without the metadata a saved image (or backup) is unrecognized.
+        source = os.path.join(os.path.dirname(IMG), 'Baofeng_5RM.img')
+        radio = radio_io.radio_from_image(source)
+        for name, overwrite in (('a.img', True), ('backup.IMG', False)):
+            path = os.path.join(self.tempdir, name)
+            radio_io.save_image_atomic(radio, path, overwrite=overwrite)
+            loaded = radio_io.radio_from_image(path)
+            self.assertIs(type(loaded), type(radio))
+            self.assertEqual(loaded.metadata['rclass'], type(radio).__name__)
+        self.assertEqual(sorted(os.listdir(self.tempdir)),
+                         ['a.img', 'backup.IMG'])
+
     def test_save_image_atomic_writes_through_symlink(self):
         real_dir = os.path.join(self.tempdir, 'real')
         os.mkdir(real_dir)

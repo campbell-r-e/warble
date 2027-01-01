@@ -99,8 +99,8 @@ class TestSerialTrace(unittest.TestCase):
         mock_tf.return_value.writelines.side_effect = [None]
         trace = serialtrace.SerialTrace(timeout=2, baudrate=9600)
         trace.open()
-        warnings.resetwarnings()
         with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter('always')
             # 1000 bytes takes about 1s, so 2s timeout should yield no warning
             trace.read(1000)
             self.assertTrue(len(w) == 0)
@@ -115,6 +115,8 @@ class TestSerialTrace(unittest.TestCase):
         trace = serialtrace.SerialTrace(timeout=2, baudrate=9600)
         trace.open()
         with warnings.catch_warnings(record=True) as w:
+            # Record it whatever filters the test run was started with
+            warnings.simplefilter('always')
             # If we do a write before the read, the time to complete the write
             # should be accounted for in the read timeout calculation
             trace.write(b'f' * 1000)
